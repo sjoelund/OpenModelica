@@ -1,0 +1,54 @@
+// name: resizableElementWise
+// keywords: NewBackend resizable array equation
+// status: correct
+// cflags: --newBackend --resizableArrays --simCodeScalarize=false
+//
+// Element-wise array equations, also of slices and of a matrix, are loops
+// over their elements. One build, simulated for N = 4 and N = 6.
+
+loadString("
+model resizableElementWise
+  parameter Integer N = 4;
+  parameter Integer M = 3;
+  parameter Real c = 2;
+  Real x[N](each fixed = false);
+  Real y[N - 1];
+  Real z[N];
+  Real w[N, M](each start = 1, each fixed = true);
+initial equation
+  for i in 1:N loop
+    x[i] = i;
+  end for;
+equation
+  der(x) = -x / (c + time);
+  y = x[1:N-1] - x[2:N];
+  z = c * x .- 1;
+  der(w) = -w;
+end resizableElementWise;
+"); getErrorString();
+
+echo(false);
+res := simulate(resizableElementWise, stopTime = 1);
+echo(true);
+// x[i](t) = i * c / (c + t)
+abs(val(y[3], 1, res.resultFile) + 2/3) < 1e-4;
+abs(val(z[4], 1, res.resultFile) - 13/3) < 1e-4;
+abs(val(w[4, 3], 1, res.resultFile) - exp(-1)) < 1e-4;
+echo(false);
+res := simulate(resizableElementWise, stopTime = 1, simflags = "-override=N=6", resimulateExecutable = "resizableElementWise");
+echo(true);
+abs(val(y[5], 1, res.resultFile) + 2/3) < 1e-4;
+abs(val(z[6], 1, res.resultFile) - 7) < 1e-4;
+abs(val(w[6, 3], 1, res.resultFile) - exp(-1)) < 1e-4;
+// Result:
+// true
+// ""
+// true
+// true
+// true
+// true
+// true
+// true
+// true
+// true
+// endResult

@@ -1776,6 +1776,12 @@ package SimCodeCodegenUtil
     output Boolean outContiguous;
   end isContiguousArrayCref;
 
+  function elementWiseCall
+    input DAE.Exp lhs;
+    input DAE.Exp rhs;
+    output Option<SimCode.SimGenericCall> call;
+  end elementWiseCall;
+
   function contiguousSliceStart
     input list<DAE.Subscript> subs;
     input list<DAE.Dimension> dims;

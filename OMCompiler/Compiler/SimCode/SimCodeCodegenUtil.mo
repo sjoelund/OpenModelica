@@ -76,6 +76,7 @@ import SimCodeFunctionUtil;
 import SimCodeUtilShared;
 import StringUtil;
 import System;
+import TypesDump;
 import UnitConversion;
 import UnitParserExt;
 import UnorderedMap;
@@ -4345,6 +4346,289 @@ algorithm
     case BackendDAE.SIM_ITERATOR_LIST()   then ComponentReferenceBasics.printComponentRefStr(iter.name) + " in " + List.toString(iter.lst, intString, List.Style.FLAT_CURLY_SHORT);
   end match;
 end simIteratorString;
+
+public function elementWiseCall
+  "An array assignment lhs = rhs as a loop over the elements of lhs: one
+   iterator per dimension and the assignment of one element. NONE() unless rhs
+   is built from scalars, arrays of the size of lhs and element-wise +, -, *,
+   / and negation, all arrays are contiguous variables other than start
+   values, and rhs does not use the variable of lhs."
+  input DAE.Exp lhs;
+  input DAE.Exp rhs;
+  output Option<SimCode.SimGenericCall> call = NONE();
+protected
+  DAE.ComponentRef cr, iter;
+  list<DAE.Exp> sizes;
+  list<DAE.ComponentRef> iters = {};
+  list<BackendDAE.SimIterator> sim_iters = {};
+  Integer k = 0;
+algorithm
+  (cr, sizes) := match lhs
+    case DAE.CREF(componentRef = cr, ty = DAE.T_ARRAY()) guard isElementWiseCref(lhs) then (cr, arraySizes(lhs.ty));
+    else (DAE.WILD(), {});
+  end match;
+  if listEmpty(sizes) or not isElementWise(rhs, sizes)
+     or List.isMemberOnTrue(ComponentReference.crefStripSubs(cr), list(ComponentReference.crefStripSubs(c) for c in Expression.extractCrefsFromExp(rhs)), ComponentReferenceBasics.crefEqual) then
+    return;
+  end if;
+  for size in sizes loop
+    k := k + 1;
+    iter := ComponentReferenceBasics.makeCrefIdent("$ae" + intString(k), DAE.T_INTEGER_DEFAULT, {});
+    iters := iter :: iters;
+    sim_iters := BackendDAE.SIM_ITERATOR_RANGE(iter, DAE.ICONST(1), DAE.ICONST(1), size, size,
+      match size case DAE.ICONST() then size.integer; else 0; end match, {}) :: sim_iters;
+  end for;
+  iters := listReverse(iters);
+  call := SOME(SimCode.SINGLE_GENERIC_CALL(-1, listReverse(sim_iters), elementExp(lhs, iters), elementExp(rhs, iters), true));
+end elementWiseCall;
+
+protected function arraySizes
+  "The sizes of the dimensions of an array type, {} if one is unknown."
+  input DAE.Type ty;
+  output list<DAE.Exp> sizes = {};
+protected
+  Boolean known;
+algorithm
+  for dim in TypesDump.getDimensions(ty) loop
+    known := match dim case DAE.DIM_UNKNOWN() then false; else true; end match;
+    if not known then
+      sizes := {};
+      return;
+    end if;
+    sizes := Expression.dimensionSizeExp(dim) :: sizes;
+  end for;
+  sizes := listReverse(sizes);
+end arraySizes;
+
+protected function isElementWise
+  input DAE.Exp exp;
+  input list<DAE.Exp> sizes "of the result";
+  output Boolean b;
+algorithm
+  b := match exp
+    case _ guard not Types.isArray(Expression.typeof(exp)) then isScalarOperand(exp);
+    case DAE.CREF() then isElementWiseCref(exp) and List.isEqualOnTrue(arraySizes(exp.ty), sizes, isSameSize);
+    case DAE.BINARY() then isElementWiseOperator(exp.operator) and isElementWise(exp.exp1, sizes) and isElementWise(exp.exp2, sizes);
+    case DAE.UNARY(operator = DAE.UMINUS_ARR()) then isElementWise(exp.exp, sizes);
+    case DAE.UNARY(operator = DAE.UMINUS()) then isElementWise(exp.exp, sizes);
+    case DAE.CAST() then isElementWise(exp.exp, sizes);
+    else false;
+  end match;
+end isElementWise;
+
+protected function isSameSize
+  "Whether two dimension sizes are equal: their terms cancel and leave no
+   constant. max(e, 0) counts as e, since a dimension size is not negative."
+  input DAE.Exp size1;
+  input DAE.Exp size2;
+  output Boolean same;
+protected
+  list<DAE.Exp> rest;
+  Option<DAE.Exp> found;
+  Option<Integer> i;
+  Integer c = 0;
+algorithm
+  same := ExpressionBasics.expEqual(size1, size2);
+  if same then
+    return;
+  end if;
+  rest := Expression.terms(nonNegativeSize(size1));
+  for t in Expression.terms(nonNegativeSize(size2)) loop
+    (rest, found) := List.deleteMemberOnTrue(t, rest, ExpressionBasics.expEqual);
+    if isNone(found) then
+      rest := Expression.negate(t) :: rest;
+    end if;
+  end for;
+  for t in rest loop
+    i := intConstant(t);
+    if isNone(i) then
+      return;
+    end if;
+    c := c + Util.getOption(i);
+  end for;
+  same := c == 0;
+end isSameSize;
+
+protected function nonNegativeSize
+  input DAE.Exp size;
+  output DAE.Exp e;
+algorithm
+  e := match size
+    case DAE.CALL(path = Absyn.IDENT("max"), expLst = {e, DAE.ICONST(0)}) then e;
+    case DAE.CALL(path = Absyn.IDENT("max"), expLst = {DAE.ICONST(0), e}) then e;
+    else size;
+  end match;
+end nonNegativeSize;
+
+protected function intConstant
+  input DAE.Exp exp;
+  output Option<Integer> i;
+protected
+  Integer n;
+algorithm
+  i := match exp
+    case DAE.ICONST(integer = n) then SOME(n);
+    case DAE.UNARY(operator = DAE.UMINUS(), exp = DAE.ICONST(integer = n)) then SOME(-n);
+    else NONE();
+  end match;
+end intConstant;
+
+protected function isScalarOperand
+  "Whether exp is a scalar that is cheap to evaluate for each element."
+  input DAE.Exp exp;
+  output Boolean b;
+algorithm
+  b := match exp
+    case DAE.RCONST() then true;
+    case DAE.ICONST() then true;
+    case DAE.CREF() then true;
+    case DAE.CAST() then isScalarOperand(exp.exp);
+    case DAE.UNARY(operator = DAE.UMINUS()) then isScalarOperand(exp.exp);
+    case DAE.BINARY(operator = DAE.ADD()) then isScalarOperand(exp.exp1) and isScalarOperand(exp.exp2);
+    case DAE.BINARY(operator = DAE.SUB()) then isScalarOperand(exp.exp1) and isScalarOperand(exp.exp2);
+    case DAE.BINARY(operator = DAE.MUL()) then isScalarOperand(exp.exp1) and isScalarOperand(exp.exp2);
+    case DAE.BINARY(operator = DAE.DIV()) then isScalarOperand(exp.exp1) and isScalarOperand(exp.exp2);
+    else false;
+  end match;
+end isScalarOperand;
+
+protected function isElementWiseOperator
+  input DAE.Operator op;
+  output Boolean b;
+algorithm
+  b := match op
+    case DAE.ADD_ARR() then true;
+    case DAE.SUB_ARR() then true;
+    case DAE.MUL_ARR() then true;
+    case DAE.DIV_ARR() then true;
+    case DAE.MUL_ARRAY_SCALAR() then true;
+    case DAE.ADD_ARRAY_SCALAR() then true;
+    case DAE.SUB_SCALAR_ARRAY() then true;
+    case DAE.DIV_ARRAY_SCALAR() then true;
+    case DAE.DIV_SCALAR_ARRAY() then true;
+    else false;
+  end match;
+end isElementWiseOperator;
+
+protected function isElementWiseCref
+  "Whether an array cref selects elements of a contiguous variable with the
+   indices, whole dimensions and ranges of its last subscripts."
+  input DAE.Exp exp;
+  output Boolean b = false;
+protected
+  DAE.ComponentRef cr;
+  DAE.Type ty;
+  list<DAE.Dimension> dims;
+  list<DAE.Subscript> subs;
+  Boolean ok, is_index;
+  Integer n_index = 0;
+algorithm
+  (cr, ty) := match exp
+    case DAE.CREF() then (exp.componentRef, exp.ty);
+    else (DAE.WILD(), DAE.T_UNKNOWN_DEFAULT);
+  end match;
+  if ComponentReference.crefHaveSubs(ComponentReferenceBasics.crefStripLastSubs(cr)) then
+    return;
+  end if;
+  dims := TypesDump.getDimensions(ComponentReference.crefLastType(cr));
+  subs := ComponentReference.crefLastSubs(cr);
+  for sub in subs loop
+    (ok, is_index) := match sub
+      case DAE.INDEX() then (not Types.isArray(Expression.typeof(sub.exp)), true);
+      case DAE.WHOLEDIM() then (true, false);
+      case DAE.WHOLE_NONEXP() then (true, false);
+      case DAE.SLICE(exp = DAE.RANGE()) then (true, false);
+      else (false, false);
+    end match;
+    if not ok then
+      return;
+    end if;
+    if is_index then
+      n_index := n_index + 1;
+    end if;
+  end for;
+  b := not ComponentReference.isStartCref(cr)
+       and listLength(subs) <= listLength(dims)
+       and listLength(dims) - n_index == listLength(TypesDump.getDimensions(ty))
+       and isContiguousArrayCref(ComponentReference.crefStripSubs(cr), SimCodeFunction.contextSimulationNonDiscrete);
+end isElementWiseCref;
+
+protected function elementExp
+  "The element of exp at the iterators, for an exp that isElementWise accepts."
+  input DAE.Exp exp;
+  input list<DAE.ComponentRef> iters;
+  output DAE.Exp elem;
+algorithm
+  elem := match exp
+    case _ guard not Types.isArray(Expression.typeof(exp)) then exp;
+    case DAE.CREF() then DAE.CREF(elementCref(exp.componentRef, iters), Types.arrayElementType(exp.ty));
+    case DAE.BINARY() then DAE.BINARY(elementExp(exp.exp1, iters), scalarOperator(exp.operator), elementExp(exp.exp2, iters));
+    case DAE.UNARY() then DAE.UNARY(scalarOperator(exp.operator), elementExp(exp.exp, iters));
+    case DAE.CAST() then DAE.CAST(Types.arrayElementType(exp.ty), elementExp(exp.exp, iters));
+  end match;
+end elementExp;
+
+protected function elementCref
+  input DAE.ComponentRef cr;
+  input list<DAE.ComponentRef> iters;
+  output DAE.ComponentRef elem;
+protected
+  list<DAE.Subscript> subs = ComponentReference.crefLastSubs(cr), elem_subs = {};
+  list<DAE.ComponentRef> rest = iters;
+  DAE.Subscript sub;
+algorithm
+  for dim in TypesDump.getDimensions(ComponentReference.crefLastType(cr)) loop
+    if listEmpty(subs) then
+      sub := DAE.WHOLEDIM();
+    else
+      sub :: subs := subs;
+    end if;
+    (elem_subs, rest) := match sub
+      case DAE.INDEX() then (sub :: elem_subs, rest);
+      else (DAE.INDEX(elementIndex(sub, DAE.CREF(listHead(rest), DAE.T_INTEGER_DEFAULT))) :: elem_subs, listRest(rest));
+    end match;
+  end for;
+  elem := ComponentReference.crefSetLastSubs(cr, listReverse(elem_subs));
+end elementCref;
+
+protected function elementIndex
+  "The index that a whole dimension or range subscript selects at iterator
+   value it."
+  input DAE.Subscript sub;
+  input DAE.Exp it;
+  output DAE.Exp index;
+protected
+  DAE.Exp start, step;
+algorithm
+  index := match sub
+    case DAE.SLICE(exp = DAE.RANGE(start = start, step = SOME(step))) guard not Expression.isConstOne(step)
+      then Expression.expAdd(start, Expression.expMul(Expression.expSub(it, DAE.ICONST(1)), step));
+    case DAE.SLICE(exp = DAE.RANGE(start = start)) then Expression.expAdd(it, Expression.expSub(start, DAE.ICONST(1)));
+    else it;
+  end match;
+end elementIndex;
+
+protected function scalarOperator
+  input DAE.Operator op;
+  output DAE.Operator scalar_op;
+protected
+  DAE.Type ty = Types.arrayElementType(Expression.typeofOp(op));
+algorithm
+  scalar_op := match op
+    case DAE.ADD_ARR() then DAE.ADD(ty);
+    case DAE.SUB_ARR() then DAE.SUB(ty);
+    case DAE.MUL_ARR() then DAE.MUL(ty);
+    case DAE.DIV_ARR() then DAE.DIV(ty);
+    case DAE.MUL_ARRAY_SCALAR() then DAE.MUL(ty);
+    case DAE.ADD_ARRAY_SCALAR() then DAE.ADD(ty);
+    case DAE.SUB_SCALAR_ARRAY() then DAE.SUB(ty);
+    case DAE.DIV_ARRAY_SCALAR() then DAE.DIV(ty);
+    case DAE.DIV_SCALAR_ARRAY() then DAE.DIV(ty);
+    case DAE.UMINUS_ARR() then DAE.UMINUS(ty);
+    case DAE.UMINUS() then DAE.UMINUS(ty);
+    else op;
+  end match;
+end scalarOperator;
 
 public function useSparseSolver
 "Whether a system of this size and sparsity is factorized sparse or dense. The

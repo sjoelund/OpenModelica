@@ -36,10 +36,9 @@ pub(super) fn lower_equation_inner(
             };
             ctx.sim_assign(&lhs, exp)
         }
-        // A whole-array assignment `lhs := exp` (lhs is already a cref expression,
-        // exp an array-valued expression). For a model array variable this routes
-        // through the whole-array scatter in `compile_sim_cref_assign`.
-        E::SES_ARRAY_CALL_ASSIGN { lhs, exp, .. } => ctx.sim_assign(lhs, exp),
+        // An array assignment `lhs := exp` (lhs is already a cref expression, exp
+        // an array-valued expression).
+        E::SES_ARRAY_CALL_ASSIGN { lhs, exp, .. } => emit_array_call_assign(ctx, lhs, exp),
         // C's `equationGenericAssign`.
         E::SES_RESIZABLE_ASSIGN { call_index, iters, .. } => emit_resizable_assign(ctx, *call_index, iters),
         E::SES_GENERIC_ASSIGN {

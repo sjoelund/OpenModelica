@@ -23,6 +23,22 @@ pub(crate) fn emit_resizable_assign(
     emit_loops(ctx, &iters, &mut |ctx| emit_call_body(ctx, &call))
 }
 
+/// `SES_ARRAY_CALL_ASSIGN`: an element-wise array assignment is a loop over the
+/// elements of `lhs`, like C's `elementWiseLoop`, any other assigns the whole array.
+pub(crate) fn emit_array_call_assign(
+    ctx: &mut FnCtx,
+    lhs: &metamodelica::Ref<DAE::Exp>,
+    exp: &metamodelica::Ref<DAE::Exp>,
+) -> Result<()> {
+    if !ctx.sim()?.jacobian {
+        if let Some(call) = openmodelica_codegen_util::SimCodeCodegenUtil::elementWiseCall(lhs, exp.clone())? {
+            let iters: Vec<&BackendDAE::SimIterator> = (&**call_iters(&call)).into_iter().collect();
+            return emit_loops(ctx, &iters, &mut |ctx| emit_call_body(ctx, &call));
+        }
+    }
+    ctx.sim_assign(lhs, exp)
+}
+
 /// `SES_GENERIC_ASSIGN`: run call `call_index` for each index in `scal_indices`.
 pub(crate) fn emit_generic_assign(ctx: &mut FnCtx, call_index: i32, scal_indices: &List<i32>) -> Result<()> {
     let call = lookup_call(ctx, call_index)?;

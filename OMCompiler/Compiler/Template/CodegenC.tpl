@@ -7716,6 +7716,8 @@ template equationArrayCallAssign(SimEqSystem eq, Context context,
 <%match eq
 
 case eqn as SES_ARRAY_CALL_ASSIGN(lhs=lhs as CREF(__)) then
+  let loop = elementWiseLoop(lhs, exp, context, &varDecls, &varFrees, &auxFunction)
+  if loop then loop else
   let &preExp = buffer ""
   let expPart = daeExp(exp, context, &preExp, &varDecls, &varFrees, &auxFunction)
   if boolAnd(crefSubIsScalar(lhs.componentRef), isStartCref(lhs.componentRef)) then
@@ -7759,6 +7761,35 @@ case eqn as SES_ARRAY_CALL_ASSIGN(lhs=lhs as CREF(__)) then
 <%endModelicaLine()%>
 >>
 end equationArrayCallAssign;
+
+template elementWiseLoop(DAE.Exp lhs, DAE.Exp rhs, Context context, Text &varDecls, Text &varFrees, Text &auxFunction)
+ "An element-wise array assignment as a loop over the elements, without
+  temporary arrays. Empty if it is not one, see SimCodeCodegenUtil.elementWiseCall."
+::=
+  match context
+  case SIMULATION_CONTEXT(__) then
+    match elementWiseCall(lhs, rhs)
+    case SOME(call as SINGLE_GENERIC_CALL(__)) then
+      let &sub = buffer ""
+      let &forPreExp = buffer ""
+      let forIter = (call.iters |> it => forIterator(it, context, &forPreExp, &varDecls, &varFrees, &auxFunction, &sub); separator="\n")
+      let forTail = (call.iters |> it => "}"; separator="\n")
+      let &preExp = buffer ""
+      let &bodyDecls = buffer ""
+      let &bodyFrees = buffer ""
+      let body = genericCallLhsRhs(call.lhs, call.rhs, context, &preExp, &bodyDecls, &bodyFrees, &auxFunction)
+      <<
+      <%forIter%>
+        <%forPreExp%>
+        {
+          <%bodyDecls%>
+          <%preExp%>
+          <%body%>
+          <%bodyFrees%>
+        }
+      <%forTail%>
+      >>
+end elementWiseLoop;
 
 template equationResidualAt(Exp exp, Text &varDecls, Text &varFrees, Text &auxFunction, Integer eq_index, Text res_index)
  "like equationResidual with the position in the residual vector as expression"

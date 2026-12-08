@@ -78,6 +78,7 @@ resizableConnectArrays.mos \
 resizableConnectSizeAlias.mos \
 resizableManySizes.mos \
 resizableContiguousSlice.mos \
+resizableElementWise.mos \
 literalConnects.mos \
 resizableSparseLoop.mos \
 resizableInputs.mos \

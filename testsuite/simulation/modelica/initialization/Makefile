@@ -43,6 +43,7 @@ homotopy5.mos \
 homotopy6.mos \
 homotopy7.mos \
 homotopy8.mos \
+homotopyFallback.mos \
 initStartTearingDegree1.mos \
 initStartValueCycle.mos \
 initStartValueCycle2.mos \

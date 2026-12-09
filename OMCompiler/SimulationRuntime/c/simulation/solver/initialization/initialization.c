@@ -303,6 +303,116 @@ void log_homotopy_lambda_vars(DATA *data, threadData_t *threadData, const char* 
   return;
 }
 
+static void markSystemsSolved(DATA *data)
+{
+#if !defined(OMC_NUM_NONLINEAR_SYSTEMS) || OMC_NUM_NONLINEAR_SYSTEMS>0
+  for (long i = 0; i < data->modelData->nNonLinearSystems; ++i) {
+    data->simulationInfo->nonlinearSystemData[i].solved = 1;
+  }
+#endif
+#if !defined(OMC_NUM_LINEAR_SYSTEMS) || OMC_NUM_LINEAR_SYSTEMS>0
+  for (long i = 0; i < data->modelData->nLinearSystems; ++i) {
+    data->simulationInfo->linearSystemData[i].solved = 1;
+  }
+#endif
+#if !defined(OMC_NUM_MIXED_SYSTEMS) || OMC_NUM_MIXED_SYSTEMS>0
+  for (long i = 0; i < data->modelData->nMixedSystems; ++i) {
+    data->simulationInfo->mixedSystemData[i].solved = 1;
+  }
+#endif
+}
+
+/* The variables and parameters before the first attempt to solve the
+ * initialization problem. A second attempt starts from them again. */
+typedef struct INIT_START_POINT
+{
+  modelica_real *realVars;
+  modelica_integer *integerVars;
+  modelica_boolean *booleanVars;
+  modelica_real *realParameter;
+  modelica_integer *integerParameter;
+  modelica_boolean *booleanParameter;
+} INIT_START_POINT;
+
+static void *copyValues(const void *values, size_t size)
+{
+  void *copy = malloc(size ? size : 1);
+  assertStreamPrint(NULL, NULL != copy, "Out of memory.");
+  if (size) {
+    memcpy(copy, values, size);
+  }
+  return copy;
+}
+
+static void saveStartPoint(DATA *data, INIT_START_POINT *start)
+{
+  const MODEL_DATA *mData = data->modelData;
+  const SIMULATION_DATA *sData = data->localData[0];
+  const SIMULATION_INFO *sInfo = data->simulationInfo;
+
+  start->realVars = copyValues(sData->realVars, mData->nVariablesReal * sizeof(modelica_real));
+  start->integerVars = copyValues(sData->integerVars, mData->nVariablesInteger * sizeof(modelica_integer));
+  start->booleanVars = copyValues(sData->booleanVars, mData->nVariablesBoolean * sizeof(modelica_boolean));
+  start->realParameter = copyValues(sInfo->realParameter, mData->nParametersReal * sizeof(modelica_real));
+  start->integerParameter = copyValues(sInfo->integerParameter, mData->nParametersInteger * sizeof(modelica_integer));
+  start->booleanParameter = copyValues(sInfo->booleanParameter, mData->nParametersBoolean * sizeof(modelica_boolean));
+}
+
+static void restoreStartPoint(DATA *data, const INIT_START_POINT *start)
+{
+  const MODEL_DATA *mData = data->modelData;
+  SIMULATION_DATA *sData = data->localData[0];
+  SIMULATION_INFO *sInfo = data->simulationInfo;
+
+  memcpy(sData->realVars, start->realVars, mData->nVariablesReal * sizeof(modelica_real));
+  memcpy(sData->integerVars, start->integerVars, mData->nVariablesInteger * sizeof(modelica_integer));
+  memcpy(sData->booleanVars, start->booleanVars, mData->nVariablesBoolean * sizeof(modelica_boolean));
+  memcpy(sInfo->realParameter, start->realParameter, mData->nParametersReal * sizeof(modelica_real));
+  memcpy(sInfo->integerParameter, start->integerParameter, mData->nParametersInteger * sizeof(modelica_integer));
+  memcpy(sInfo->booleanParameter, start->booleanParameter, mData->nParametersBoolean * sizeof(modelica_boolean));
+  storePreValues(data);
+  overwriteOldSimulationData(data);
+  /* a system only the failed attempt solved, e.g. at lambda = 0, does not count */
+  markSystemsSolved(data);
+  sInfo->homotopySteps = 0;
+}
+
+static void freeStartPoint(INIT_START_POINT *start)
+{
+  free(start->realVars);
+  free(start->integerVars);
+  free(start->booleanVars);
+  free(start->realParameter);
+  free(start->integerParameter);
+  free(start->booleanParameter);
+}
+
+/*! \fn static int solveWithoutHomotopy(DATA *data, threadData_t *threadData)
+ *
+ *  Solves the initialization problem at lambda = 1, where each homotopy
+ *  operator is its actual argument.
+ *
+ *  \return 1 on success. The error of a failure is cleared.
+ */
+static int solveWithoutHomotopy(DATA *data, threadData_t *threadData)
+{
+  HOMOTOPY_METHOD homotopyMethod = data->callback->homotopyMethod;
+  int success = 0;
+
+  /* try */
+  OMC_TRY_INTERNAL(simulationJumpBuffer)
+    /* solve_nonlinear_system does not use homotopy for this approach */
+    data->callback->homotopyMethod = GLOBAL_EQUIDISTANT_HOMOTOPY;
+    data->simulationInfo->lambda = 1.0;
+    data->callback->functionInitialEquations(data, threadData);
+  /* catch */
+  if (OMC_ERROR_RAISED()) { OMC_ERROR_CLEAR(); } else { success = 1; }
+  OMC_CATCH_INTERNAL(simulationJumpBuffer)
+  data->callback->homotopyMethod = homotopyMethod;
+
+  return success;
+}
+
 /*! \fn static int symbolic_initialization(DATA *data, threadData_t *threadData)
  *
  *  \param [ref] [data]
@@ -321,9 +431,11 @@ static int symbolic_initialization(DATA *data, threadData_t *threadData)
   MODEL_DATA *mData = data->modelData;
   modelica_boolean homotopySupport = FALSE;
   int solveWithGlobalHomotopy;
-  int triedWithoutHomotopy = 0;
+  int tryWithoutHomotopy;
   int adaptiveGlobal;
   int kinsol = (data->simulationInfo->nlsMethod == NLS_KINSOL);
+  const char *failedMethod = NULL;
+  INIT_START_POINT startPoint;
 
 #if !defined(OMC_NUM_NONLINEAR_SYSTEMS) || OMC_NUM_NONLINEAR_SYSTEMS>0
   for(i=0; i<mData->nNonLinearSystems; i++) {
@@ -342,6 +454,9 @@ static int symbolic_initialization(DATA *data, threadData_t *threadData)
   adaptiveGlobal = data->callback->homotopyMethod == GLOBAL_ADAPTIVE_HOMOTOPY;  /* new global homotopy approach (adaptive lambda) */
   solveWithGlobalHomotopy = homotopySupport
                             && ((data->callback->homotopyMethod == GLOBAL_EQUIDISTANT_HOMOTOPY && init_lambda_steps >= 1) || adaptiveGlobal);
+  /* TO-DO: For the adaptive global approach, provide a separate DAE with
+     the original unmanipulated systems for trying without homotopy */
+  tryWithoutHomotopy = !(adaptiveGlobal && kinsol);
 
   /* initialize all relations that are ZeroCrossings */
   storePreValues(data);
@@ -354,39 +469,29 @@ static int symbolic_initialization(DATA *data, threadData_t *threadData)
     data->simulationInfo->lambda = 1.0;
     data->callback->functionInitialEquations(data, threadData);
     OMC_ERROR_CHECK_RETURN(-1);
+    storeRelations(data);
+    return data->callback->functionRemovedInitialEquations(data, threadData);
+  }
 
-  /* If there is homotopy in the model and global homotopy is activated
-     and homotopy on first try is deactivated,
-     TRY TO SOLVE WITHOUT HOMOTOPY FIRST.
-     TO-DO: For the adaptive global approach, provide a separate DAE with
-     the original unmanipulated systems for trying without homotopy */
-  } else if (!omc_flag[FLAG_HOMOTOPY_ON_FIRST_TRY]) {
-    /* try */
-  OMC_TRY_INTERNAL(simulationJumpBuffer)
-    if (adaptiveGlobal && kinsol) {
+  /* Global homotopy and solving without homotopy are each tried once,
+     homotopy first unless -noHomotopyOnFirstTry. */
+  saveStartPoint(data, &startPoint);
+
+  if (!omc_flag[FLAG_HOMOTOPY_ON_FIRST_TRY]) {
+    if (!tryWithoutHomotopy) {
       infoStreamPrint(OMC_LOG_INIT_HOMOTOPY, 0, "Automatically set -homotopyOnFirstTry, because trying without homotopy first is not supported for the adaptive global approach in combination with KINSOL.");
     } else {
-      if (adaptiveGlobal)
-        data->callback->homotopyMethod = GLOBAL_EQUIDISTANT_HOMOTOPY;  /* global homotopy (equidistant lambda) */
-      data->simulationInfo->lambda = 1.0;
       infoStreamPrint(OMC_LOG_INIT_HOMOTOPY, 0, "Try to solve the initialization problem without homotopy first.");
-      data->callback->functionInitialEquations(data, threadData);
-      triedWithoutHomotopy = 1;
-    }
-
-    /* catch */
-  if (OMC_ERROR_RAISED()) { OMC_ERROR_CLEAR(); } else if (triedWithoutHomotopy) { solveWithGlobalHomotopy = 0; }
-  OMC_CATCH_INTERNAL(simulationJumpBuffer)
-    if (adaptiveGlobal)
-      data->callback->homotopyMethod = GLOBAL_ADAPTIVE_HOMOTOPY; /* new global homotopy approach (adaptive lambda) */
-    if(solveWithGlobalHomotopy) {
-      if (!kinsol)
+      tryWithoutHomotopy = 0;
+      if (solveWithoutHomotopy(data, threadData)) {
+        solveWithGlobalHomotopy = 0;
+      } else if (!kinsol) {
         warningStreamPrint(OMC_LOG_ASSERT, 0, "Failed to solve the initialization problem without homotopy method. If homotopy is available the homotopy method is used now.");
+      }
+    }
+    if (solveWithGlobalHomotopy) {
       omc_flag[FLAG_HOMOTOPY_ON_FIRST_TRY] = 1;
-      setAllParamsToStart(data->simulationInfo, data->modelData);
-      setAllVarsToStart(data->localData[0], data->simulationInfo, data->modelData);
-      data->callback->updateBoundParameters(data, threadData);
-      data->callback->updateBoundVariableAttributes(data, threadData);
+      restoreStartPoint(data, &startPoint);
     }
   }
 
@@ -441,6 +546,10 @@ static int symbolic_initialization(DATA *data, threadData_t *threadData)
       {
         data->callback->functionInitialEquations(data, threadData);
       }
+      if (OMC_ERROR_RAISED())
+      {
+        break;
+      }
 
       infoStreamPrint(OMC_LOG_INIT_HOMOTOPY, 0, "homotopy parameter lambda = %g done\n---------------------------", lambda);
 
@@ -458,14 +567,23 @@ static int symbolic_initialization(DATA *data, threadData_t *threadData)
 
     messageClose(OMC_LOG_INIT_HOMOTOPY);
 
-    /* Error handling in case an assert was thrown */
-    if (!success)
-    {
-      errorStreamPrint(OMC_LOG_ASSERT, 0, "Failed to solve the initialization problem with global homotopy with equidistant step size.");
-      throwStreamPrint(threadData, "Unable to solve initialization problem.");
+    if (success) {
+      data->simulationInfo->homotopySteps += init_lambda_steps;
+    } else if (tryWithoutHomotopy) {
+      warningStreamPrint(OMC_LOG_ASSERT, 0, "Failed to solve the initialization problem with global homotopy with equidistant step size. Check the simplified arguments of the homotopy operators. The initialization problem is solved without homotopy method now.");
+      restoreStartPoint(data, &startPoint);
+      if (!solveWithoutHomotopy(data, threadData)) {
+        failedMethod = "without homotopy method";
+      }
+    } else {
+      failedMethod = "with global homotopy with equidistant step size";
     }
+  }
+  freeStartPoint(&startPoint);
 
-    data->simulationInfo->homotopySteps += init_lambda_steps;
+  if (failedMethod) {
+    errorStreamPrint(OMC_LOG_ASSERT, 0, "Failed to solve the initialization problem %s.", failedMethod);
+    throwStreamPrint(threadData, "Unable to solve initialization problem.");
   }
 
   /* If there is homotopy in the model and the adaptive global homotopy approach is activated
@@ -890,21 +1008,7 @@ int initialization(DATA *data, threadData_t *threadData, const char* pInitMethod
   /* initialize all (nonlinear|linear|mixed) systems
    * This is a workaround and should be removed as soon as possible.
    */
-#if !defined(OMC_NUM_NONLINEAR_SYSTEMS) || OMC_NUM_NONLINEAR_SYSTEMS>0
-  for(i=0; i<data->modelData->nNonLinearSystems; ++i) {
-    data->simulationInfo->nonlinearSystemData[i].solved = 1;
-  }
-#endif
-#if !defined(OMC_NUM_LINEAR_SYSTEMS) || OMC_NUM_LINEAR_SYSTEMS>0
-  for(i=0; i<data->modelData->nLinearSystems; ++i) {
-    data->simulationInfo->linearSystemData[i].solved = 1;
-  }
-#endif
-#if !defined(OMC_NUM_MIXED_SYSTEMS) || OMC_NUM_MIXED_SYSTEMS>0
-  for(i=0; i<data->modelData->nMixedSystems; ++i) {
-    data->simulationInfo->mixedSystemData[i].solved = 1;
-  }
-#endif
+  markSystemsSolved(data);
   /* end workaround */
 
   /* select the right initialization-method */

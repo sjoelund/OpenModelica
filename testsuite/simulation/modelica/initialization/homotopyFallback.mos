@@ -1,0 +1,82 @@
+// name: homotopyFallback
+// keywords: initialization, homotopy
+// status: correct
+// cflags:
+// teardown_command: rm -rf initializationTests.homotopyFallback* _initializationTests.homotopyFallback* output.log
+//
+// The global homotopy stops at the first step that fails, and the
+// initialization problem is solved without homotopy. The solution of the
+// simplified (lambda = 0) problem violates an assertion, and in
+// homotopyFallback2 also the actual solution does.
+//
+
+loadString("
+within ;
+package initializationTests
+  function positive
+    input Real x;
+    output Real y = x;
+  algorithm
+    assert(x > 0, \"x is not positive\");
+  end positive;
+
+  model homotopyFallback1
+    Real x(start = 1), y;
+  equation
+    0 = homotopy(actual = x^3 - 8, simplified = x + 1);
+    y = positive(x);
+  end homotopyFallback1;
+
+  model homotopyFallback2
+    Real x(start = 1), y;
+  equation
+    0 = homotopy(actual = x^3 + 8, simplified = x + 1);
+    y = positive(x);
+  end homotopyFallback2;
+end initializationTests;
+"); getErrorString();
+
+simulate(initializationTests.homotopyFallback1, stopTime = 0, simflags = "-lv=LOG_INIT_HOMOTOPY"); getErrorString();
+val(y, 0.0);
+simulate(initializationTests.homotopyFallback2, stopTime = 0); getErrorString();
+
+// Result:
+// true
+// ""
+// record SimulationResult
+//     resultFile = "initializationTests.homotopyFallback1_res.mat",
+//     simulationOptions = "startTime = 0.0, stopTime = 0.0, numberOfIntervals = 500, tolerance = 1e-6, method = 'auto', fileNamePrefix = 'initializationTests.homotopyFallback1', options = '', outputFormat = 'mat', variableFilter = '.*', cflags = '', simflags = '-lv=LOG_INIT_HOMOTOPY'",
+//     messages = "LOG_INIT_HOMOTOPY | info    | Model contains homotopy operator: Use adaptive homotopy method to solve initialization problem. To disable initialization with homotopy operator use \"-noHomotopyOnFirstTry\".
+// LOG_INIT_HOMOTOPY | info    | Global homotopy with equidistant step size started.
+// LOG_INIT_HOMOTOPY | info    | The homotopy path will be exported to initializationTests.homotopyFallback1_equidistant_global_homotopy.csv.
+// LOG_INIT_HOMOTOPY | info    | homotopy process
+// |                 | |       | ---------------------------
+// LOG_INIT_HOMOTOPY | info    | homotopy parameter lambda = 0
+// LOG_ASSERT        | error   | [<interactive>:8:5-8:39:writable]
+// |                 | |       | The following assertion has been violated in function initializationTests.positive(x=-1)
+// |                 | |       | ((x > 0.0), x=-1) --> \"x is not positive\"
+// LOG_ASSERT        | warning | Failed to solve the initialization problem with global homotopy with equidistant step size. Check the simplified arguments of the homotopy operators. The initialization problem is solved without homotopy method now.
+// LOG_SUCCESS       | info    | The initialization finished successfully without homotopy method.
+// LOG_SUCCESS       | info    | The simulation finished successfully.
+// "
+// end SimulationResult;
+// ""
+// 2.0
+// record SimulationResult
+//     resultFile = "",
+//     simulationOptions = "startTime = 0.0, stopTime = 0.0, numberOfIntervals = 500, tolerance = 1e-6, method = 'auto', fileNamePrefix = 'initializationTests.homotopyFallback2', options = '', outputFormat = 'mat', variableFilter = '.*', cflags = '', simflags = ''",
+//     messages = "Simulation execution failed for model: initializationTests.homotopyFallback2
+// LOG_ASSERT        | error   | [<interactive>:8:5-8:39:writable]
+// |                 | |       | The following assertion has been violated in function initializationTests.positive(x=-1)
+// |                 | |       | ((x > 0.0), x=-1) --> \"x is not positive\"
+// LOG_ASSERT        | warning | Failed to solve the initialization problem with global homotopy with equidistant step size. Check the simplified arguments of the homotopy operators. The initialization problem is solved without homotopy method now.
+// LOG_ASSERT        | error   | [<interactive>:8:5-8:39:writable]
+// |                 | |       | The following assertion has been violated in function initializationTests.positive(x=-2)
+// |                 | |       | ((x > 0.0), x=-2) --> \"x is not positive\"
+// LOG_ASSERT        | error   | Failed to solve the initialization problem without homotopy method.
+// LOG_ASSERT        | debug   | Unable to solve initialization problem.
+// LOG_ASSERT        | info    | simulation terminated by an assertion at initialization
+// "
+// end SimulationResult;
+// ""
+// endResult

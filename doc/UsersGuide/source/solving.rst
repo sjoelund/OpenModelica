@@ -538,8 +538,14 @@ adaptive :math:`\lambda` in [0,1].
 If there is no homotopy in the model
   - Solve without homotopy method.
 
-If there is homotopy in the model or solving without homotopy failed
+If there is homotopy in the model
   - Try global homotopy approach with equidistant :math:`\lambda`.
+  - If that fails, solve without homotopy method, starting again from the
+    start values. A warning then asks to check the simplified arguments of the
+    homotopy operators.
+
+With :ref:`-noHomotopyOnFirstTry <simflag-noHomotopyOnFirstTry>` the order of
+the two methods is reversed.
 
 The default homotopy method will do three global equidistant steps from 0 to 1
 to solve the initialization system.

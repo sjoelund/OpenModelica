@@ -783,6 +783,8 @@ Map nightlyTarget(String name) {
            "-DQT_HOST_PATH=${qtLinuxPrefix()}"],
       sccache: true,
       cdylib: 'OpenModelicaCompiler.dll',
+      // The CPU baseline of its C, C++ and Rust code (SSE4.2, POPCNT).
+      march: 'x86-64-v2',
     ],
     'mac-x86_64': [
       triple: 'x86_64-apple-darwin',
@@ -824,6 +826,7 @@ Map nightlyTarget(String name) {
       floor: [GLIBC: '2.28', GLIBCXX: '3.4.25', CXXABI: '1.3.11'],
       guiFloor: [GLIBC: '2.34', GLIBCXX: '3.4.29', CXXABI: '1.3.13'],
       compat: true,
+      march: 'x86-64-v2',
     ],
     // Cross-compiled on the same 22.04 floor with the distribution's own GNU
     // cross toolchain (the rust-nightly-aarch64 add-on), which has a real gfortran,
@@ -1014,20 +1017,36 @@ void nightlyCheckFloor(String tree, Map floor) {
   """
 }
 
-// The environment that pins the symbols above the GUI floor of t (t.compat): C and
-// C++ include linux-glibc-compat.h, and every Rust library and program links
-// the wrappers of linux-glibc-compat.c, which rust_omc.cmake keeps among the
-// host rustflags it sets itself.
-List nightlyCompatEnv(Map t) {
-  if (!t.compat) {
-    return []
+// The environment of target t's omc stage, or with gui its GUI stage. C, C++ and
+// Rust are compiled for the CPU baseline t.march. A GUI stage of t.compat also
+// pins the symbols above its GUI floor: C and C++ include linux-glibc-compat.h,
+// and every Rust library and program links the wrappers of
+// linux-glibc-compat.c. rust_omc.cmake keeps these rustflags among the host
+// rustflags it sets itself.
+List nightlyEnv(Map t, boolean gui) {
+  List cflags = []
+  List rustflags = []
+  if (t.march) {
+    cflags << "-march=${t.march}"
+    rustflags << "-Ctarget-cpu=${t.march}"
   }
-  String src = "${env.WORKSPACE}/.CI/scripts/linux-glibc-compat"
-  String obj = "${env.WORKSPACE}/nightly-compat/linux-glibc-compat.o"
-  sh "mkdir -p ${env.WORKSPACE}/nightly-compat && cc -O2 -fPIC -c ${src}.c -o ${obj}"
-  String h = "${src}.h"
-  return ["CFLAGS=-include ${h}", "CXXFLAGS=-include ${h}",
-          "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=${obj}"]
+  if (gui && t.compat) {
+    String src = "${env.WORKSPACE}/.CI/scripts/linux-glibc-compat"
+    String obj = "${env.WORKSPACE}/nightly-compat/linux-glibc-compat.o"
+    sh "mkdir -p ${env.WORKSPACE}/nightly-compat && cc -O2 -fPIC -c ${src}.c -o ${obj}"
+    cflags << "-include ${src}.h"
+    rustflags << "-Clink-arg=${obj}"
+  }
+  // A native target (linux64) has no triple.
+  String triple = (t.triple ?: 'x86_64-unknown-linux-gnu').toUpperCase().replace('-', '_')
+  List e = []
+  if (cflags) {
+    e += ["CFLAGS=${cflags.join(' ')}", "CXXFLAGS=${cflags.join(' ')}"]
+  }
+  if (rustflags) {
+    e << "CARGO_TARGET_${triple}_RUSTFLAGS=${rustflags.join(' ')}"
+  }
+  return e
 }
 
 // Stage 2: omc and the simulation runtime for one target, GUI clients off.
@@ -1040,9 +1059,11 @@ void buildRustNightlyOMC(String name) {
   List flags = nightlyCommonFlags(t) + nightlyHandoverFlags() +
                ['-DOM_ENABLE_GUI_CLIENTS=OFF', '-DRUST_OMC_SCRIPTING_API=ON',
                 '-DOM_OMC_ENABLE_CPP_RUNTIME=ON']
-  sh "cmake -S . -B build_cmake ${flags.join(' ')}"
-  withSccache {
-    sh "cmake --build build_cmake --parallel ${numPhysicalCPU()} --target install"
+  withEnv(nightlyEnv(t, false)) {
+    sh "cmake -S . -B build_cmake ${flags.join(' ')}"
+    withSccache {
+      sh "cmake --build build_cmake --parallel ${numPhysicalCPU()} --target install"
+    }
   }
   nightlyCheckArtifacts(t)
   // The cdylib (and on Windows its import library) for the GUI stage, staged in
@@ -1094,7 +1115,7 @@ void buildRustTargetGUI(Map t, String cdylib, String buildDir) {
                ['-DOM_ENABLE_GUI_CLIENTS=ON',
                 "-DRUST_OMC_PREBUILT_CDYLIB=${cdylib}",
                 "-DRUST_OMC_PREBUILT_SCRIPTING_API_QT_DIR=${d}/scripting-api-qt"]
-  withEnv(nightlyCompatEnv(t)) {
+  withEnv(nightlyEnv(t, true)) {
     sh "cmake -S . -B ${buildDir} ${flags.join(' ')}"
     withSccache {
       sh "cmake --build ${buildDir} --parallel ${numPhysicalCPU()} --target install"
@@ -2234,9 +2255,11 @@ void crossBuildOMCWindows() {
   List flags = nightlyCommonFlags(t) + nightlyHandoverFlags() +
                ['-DOM_ENABLE_GUI_CLIENTS=OFF', '-DRUST_OMC_SCRIPTING_API=ON',
                 '-DOM_OMC_ENABLE_CPP_RUNTIME=ON']
-  sh "cmake -S . -B build_cmake ${flags.join(' ')}"
-  withSccache {
-    sh "cmake --build build_cmake --parallel ${numPhysicalCPU()} --target install"
+  withEnv(nightlyEnv(t, false)) {
+    sh "cmake -S . -B build_cmake ${flags.join(' ')}"
+    withSccache {
+      sh "cmake --build build_cmake --parallel ${numPhysicalCPU()} --target install"
+    }
   }
   nightlyCheckArtifacts(t)
   buildRustTargetGUI(t, "${env.WORKSPACE}/build_cmake/OMCompiler/Compiler/rust-target/${t.triple}/release/${t.cdylib}",

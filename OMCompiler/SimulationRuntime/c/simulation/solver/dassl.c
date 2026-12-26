@@ -484,6 +484,7 @@ int dassl_step(DATA* data, threadData_t *threadData, SOLVER_INFO* solverInfo)
   int return_from_small_step = 0;
   int firstStepRestarts = 0;
   int workRetries = 0;
+  double quotaTime = solverInfo->currentTime;
   const modelica_boolean storeSolverSteps = spatialDistributionStoresSolverSteps(data, solverInfo->solverRootFinding);
 
   DASSL_DATA *dasslData = (DASSL_DATA*) solverInfo->solverData;
@@ -619,7 +620,7 @@ int dassl_step(DATA* data, threadData_t *threadData, SOLVER_INFO* solverInfo)
       /* rhs final flag is TRUE during for output evaluation */
       RHSFinalFlag = 1;
 
-      if(dasslData->idid == -1 && workRetries++ < SOLVER_WORK_RETRIES)
+      if(dasslData->idid == -1 && continueAfterWorkQuota(solverInfo->currentTime, &quotaTime, &workRetries))
       {
         fflush(stderr);
         fflush(stdout);

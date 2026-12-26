@@ -8162,7 +8162,7 @@ struct DasslDriver {
     pending_tout: Option<f64>,
     /// DASKR continuations spent on the in-progress interval (persisted so the
     /// cap bounds one interval across yields).
-    work_retries: u32,
+    work_quota: openmodelica_solvers::WorkQuota,
     tiny_steps: TinySteps,
     /// [`dassl::restart_first_step`]s since DASKR last succeeded.
     first_step_restarts: u32,
@@ -8303,7 +8303,7 @@ impl DasslDriver {
             pending_tout: None,
             step_emit: StepEmit::new(),
             no_grid_primed: false,
-            work_retries: 0,
+            work_quota: Default::default(),
             tiny_steps: TinySteps::default(),
             first_step_restarts: 0,
             pending_terminate,
@@ -8472,7 +8472,7 @@ impl Driver for DasslDriver {
             // IDID=-1: DASKR hit its per-call work quota before TOUT — resume with
             // INFO(1)=1, up to a cap. INFO(3)=1 keeps a call to one step, so this is
             // C's guard rather than a path a stiff interval takes.
-            // `pending_tout`/`work_retries` persist an interval unfinished at a yield.
+            // `pending_tout`/`work_quota` persist an interval unfinished at a yield.
             let fresh = self.pending_tout.is_none();
             let mut tout = self.pending_tout.unwrap_or_else(|| {
                 self.retry.clamp(
@@ -8559,7 +8559,7 @@ impl Driver for DasslDriver {
             if let Some(err) = ctx.err.take() {
                 return Err(err);
             }
-            if self.idid == -1 && self.work_retries < openmodelica_solvers::SOLVER_WORK_RETRIES {
+            if self.idid == -1 && self.work_quota.retry(self.t) {
                 omclog::warning!(
                     omclog::SOLVER,
                     false,
@@ -8567,7 +8567,6 @@ impl Driver for DasslDriver {
                     format_g(self.t, 15),
                 );
                 self.info[0] = 1;
-                self.work_retries += 1;
                 self.pending_tout = Some(tout);
                 self.retry.close(e)?;
                 continue;
@@ -8607,7 +8606,7 @@ impl Driver for DasslDriver {
             // `-noEquidistantTimeGrid`, where a step is an output point of its own.
             if self.idid == 1 {
                 self.pending_tout = Some(tout);
-                self.work_retries = 0;
+                self.work_quota.reset();
                 if !no_equidistant_grid() {
                     self.retry.close(e)?;
                     continue;
@@ -8631,7 +8630,7 @@ impl Driver for DasslDriver {
             // Interval complete: reset the resume state, write the interpolated state
             // back, and emit the row.
             self.pending_tout = None;
-            self.work_retries = 0;
+            self.work_quota.reset();
             for i in 0..n_states {
                 write_f64(e, states_base + (i as u32) * 8, self.y[i])?;
             }
@@ -8672,7 +8671,7 @@ impl Driver for DasslDriver {
         self.t = t;
         // The step is retaken over the step size limit `undo` left behind.
         self.pending_tout = None;
-        self.work_retries = 0;
+        self.work_quota.reset();
         // C's `dassl_step` takes both from what `restoreOldValues` just put back.
         for i in 0..self.n_states {
             self.y[i] = read_f64(e, self.states_base + (i as u32) * 8)?;
@@ -8950,7 +8949,7 @@ struct CvodeState {
     start: Option<OdeStart>,
     /// Restarted after an event: the next step starts with [`restart_step`].
     restarted: bool,
-    work_retries: u32,
+    work_quota: openmodelica_solvers::WorkQuota,
     /// Whether building the block still logs the banner; an FMU already did, at
     /// `fmi2Instantiate`.
     banner: bool,
@@ -9192,8 +9191,7 @@ impl CvodeState {
         y.copy_from_slice(cv.y());
         Ok(match stop {
             crate::sundials::Stop::Failed(flag)
-                if flag == crate::sundials::CV_TOO_MUCH_WORK
-                    && self.work_retries < openmodelica_solvers::SOLVER_WORK_RETRIES =>
+                if flag == crate::sundials::CV_TOO_MUCH_WORK && self.work_quota.retry(*t) =>
             {
                 omclog::warning!(
                     omclog::SOLVER,
@@ -9201,13 +9199,12 @@ impl CvodeState {
                     "##CVODE## has done too much work with small steps at time = {}. Continuing to solve anyway.",
                     format_g(*t, 15),
                 );
-                self.work_retries += 1;
                 Progress::WorkQuota
             }
             crate::sundials::Stop::Failed(crate::sundials::CV_RTFUNC_FAIL) => Progress::RootThrew,
             crate::sundials::Stop::Failed(flag) => Progress::Failed(sundials_step_failed("CVODE", flag, *t)),
             other => {
-                self.work_retries = 0;
+                self.work_quota.reset();
                 match other {
                     crate::sundials::Stop::Root => Progress::Root,
                     crate::sundials::Stop::Stepped => Progress::Stepped,
@@ -9224,7 +9221,7 @@ struct IdaState {
     rtol: f64,
     atol: Vec<f64>,
     n_roots: usize,
-    work_retries: u32,
+    work_quota: openmodelica_solvers::WorkQuota,
     /// C's `restartAfterLSFail`: the one `IDAReInit` retry a failed step gets.
     restarted: bool,
     setup: IdaSetup,
@@ -9302,8 +9299,7 @@ impl IdaState {
         }
         Ok(match stop {
             crate::sundials::Stop::Failed(flag)
-                if flag == crate::sundials::IDA_TOO_MUCH_WORK
-                    && self.work_retries < openmodelica_solvers::SOLVER_WORK_RETRIES =>
+                if flag == crate::sundials::IDA_TOO_MUCH_WORK && self.work_quota.retry(*t) =>
             {
                 omclog::warning!(
                     omclog::SOLVER,
@@ -9311,7 +9307,6 @@ impl IdaState {
                     "##IDA## has done too much work with small steps at time = {}. Continuing to solve anyway.",
                     format_g(*t, 15),
                 );
-                self.work_retries += 1;
                 Progress::WorkQuota
             }
             // C's `ida_solver_step`: one `IDAReInit` retry for a failed setup.
@@ -9329,7 +9324,7 @@ impl IdaState {
             crate::sundials::Stop::Failed(crate::sundials::IDA_RTFUNC_FAIL) => Progress::RootThrew,
             crate::sundials::Stop::Failed(flag) => Progress::Failed(sundials_step_failed("IDA", flag, *t)),
             other => {
-                self.work_retries = 0;
+                self.work_quota.reset();
                 self.restarted = false;
                 match other {
                     crate::sundials::Stop::Root => Progress::Root,
@@ -9853,7 +9848,7 @@ impl SolverCore {
                     setup: CvodeSetup::new(model),
                     start: None,
                     restarted: false,
-                    work_retries: 0,
+                    work_quota: Default::default(),
                     banner: true,
                     stop_at_target: false,
                 }),
@@ -9862,7 +9857,7 @@ impl SolverCore {
                     rtol: tol,
                     atol,
                     n_roots: nrt as usize,
-                    work_retries: 0,
+                    work_quota: Default::default(),
                     restarted: false,
                     setup: IdaSetup::new(model)?,
                 }),
@@ -12532,7 +12527,7 @@ struct CvodeDriver {
     dss: StateSelection,
     rows: Vec<f64>,
     /// Resumes an output interval left unfinished by a work-quota return or a yield.
-    work_retries: u32,
+    work_quota: openmodelica_solvers::WorkQuota,
     pending_terminate: bool,
     finished: bool,
     /// Where a retried step ends, short of this row's grid point.
@@ -12598,7 +12593,7 @@ impl CvodeDriver {
             t: start,
             dss,
             rows,
-            work_retries: 0,
+            work_quota: Default::default(),
             pending_terminate,
             finished: false,
             pending_tout: None,
@@ -12749,8 +12744,7 @@ impl Driver for CvodeDriver {
             match stop_reason {
                 crate::sundials::Stop::Reached | crate::sundials::Stop::Stepped | crate::sundials::Stop::Root => {}
                 crate::sundials::Stop::Failed(flag)
-                    if flag == crate::sundials::CV_TOO_MUCH_WORK
-                        && self.work_retries < openmodelica_solvers::SOLVER_WORK_RETRIES =>
+                    if flag == crate::sundials::CV_TOO_MUCH_WORK && self.work_quota.retry(self.t) =>
                 {
                     omclog::warning!(
                         omclog::SOLVER,
@@ -12758,7 +12752,6 @@ impl Driver for CvodeDriver {
                         "##CVODE## has done too much work with small steps at time = {}. Continuing to solve anyway.",
                         format_g(self.t, 15),
                     );
-                    self.work_retries += 1;
                     self.pending_tout = Some(tout);
                     self.retry.close(e)?;
                     continue;
@@ -12772,7 +12765,7 @@ impl Driver for CvodeDriver {
                     return Err(sundials_step_failed("CVODE", flag, self.t));
                 }
             }
-            self.work_retries = 0;
+            self.work_quota.reset();
             for (i, v) in cv.y().iter().enumerate() {
                 write_f64(e, states_base + (i as u32) * 8, *v)?;
             }
@@ -12812,7 +12805,7 @@ impl Driver for CvodeDriver {
         self.t = t;
         // The step is retaken over the step size limit `undo` left behind.
         self.pending_tout = None;
-        self.work_retries = 0;
+        self.work_quota.reset();
         if let Some(cv) = self.cv.as_mut() {
             for i in 0..self.n_states {
                 cv.y_mut()[i] = read_f64(e, self.states_base + (i as u32) * 8)?;
@@ -13522,7 +13515,7 @@ struct IdaDriver {
     dss: StateSelection,
     rows: Vec<f64>,
     /// Resumes an output interval left unfinished by a work-quota return or a yield.
-    work_retries: u32,
+    work_quota: openmodelica_solvers::WorkQuota,
     /// `-noEquidistantOutput{Frequency,Time}` over IDA's own steps.
     step_emit: StepEmit,
     /// C's degenerate first `-noEquidistantTimeGrid` iteration has been emitted.
@@ -13588,7 +13581,7 @@ impl IdaDriver {
             t: start,
             dss,
             rows,
-            work_retries: 0,
+            work_quota: Default::default(),
             step_emit: StepEmit::new(),
             no_grid_primed: false,
             pending_terminate,
@@ -13758,8 +13751,7 @@ impl Driver for IdaDriver {
             match stop_reason {
                 crate::sundials::Stop::Reached | crate::sundials::Stop::Stepped | crate::sundials::Stop::Root => {}
                 crate::sundials::Stop::Failed(flag)
-                    if flag == crate::sundials::IDA_TOO_MUCH_WORK
-                        && self.work_retries < openmodelica_solvers::SOLVER_WORK_RETRIES =>
+                    if flag == crate::sundials::IDA_TOO_MUCH_WORK && self.work_quota.retry(self.t) =>
                 {
                     omclog::warning!(
                         omclog::SOLVER,
@@ -13767,7 +13759,6 @@ impl Driver for IdaDriver {
                         "##IDA## has done too much work with small steps at time = {}. Continuing to solve anyway.",
                         format_g(self.t, 15),
                     );
-                    self.work_retries += 1;
                     self.pending_tout = Some(tout);
                     self.retry.close(e)?;
                     continue;
@@ -13781,7 +13772,7 @@ impl Driver for IdaDriver {
                     return Err(sundials_step_failed("IDA", flag, self.t));
                 }
             }
-            self.work_retries = 0;
+            self.work_quota.reset();
             // One-step mode: the step that just ended is an output point of its own
             // and `tout` is still ahead.
             if stepped {
@@ -13842,7 +13833,7 @@ impl Driver for IdaDriver {
         self.t = t;
         // The step is retaken over the step size limit `undo` left behind.
         self.pending_tout = None;
-        self.work_retries = 0;
+        self.work_quota.reset();
         if let Some(ida) = self.ida.as_mut() {
             for i in 0..self.n_states {
                 ida.y_mut()[i] = read_f64(e, self.states_base + (i as u32) * 8)?;

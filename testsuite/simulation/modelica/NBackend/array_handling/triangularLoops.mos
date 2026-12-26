@@ -1,0 +1,99 @@
+// name: triangularLoops
+// keywords: NewBackend for-loop range iterator
+// status: correct
+//
+// The range of an inner loop depends on the iterator of the outer loop.
+//
+
+setCommandLineOptions("--newBackend"); getErrorString();
+loadString("
+package triangularLoops
+  model Algebraic
+    parameter Integer n = 3;
+    Real x[n, n];
+  equation
+    for i in 1:n loop
+      for j in 1:i loop
+        x[i, j] = 10*i + j + time;
+      end for;
+      for j in i+1:n loop
+        x[i, j] = x[j, i];
+      end for;
+    end for;
+  end Algebraic;
+
+  model States
+    Real x[3, 3](each start = 1, each fixed = true);
+  equation
+    for i in 1:3 loop
+      for j in 1:i loop
+        der(x[i, j]) = j;
+      end for;
+      for j in i+1:3 loop
+        der(x[i, j]) = 0;
+      end for;
+    end for;
+  end States;
+
+  model ThreeLevels
+    Real x[2, 2, 2];
+  equation
+    for i in 1:2 loop
+      for j in 1:i loop
+        for k in 1:j loop
+          x[i, j, k] = 100*i + 10*j + k;
+        end for;
+        for k in j+1:2 loop
+          x[i, j, k] = -1;
+        end for;
+      end for;
+      for j in i+1:2 loop
+        for k in 1:2 loop
+          x[i, j, k] = -2;
+        end for;
+      end for;
+    end for;
+  end ThreeLevels;
+end triangularLoops;
+"); getErrorString();
+
+simulate(triangularLoops.Algebraic); getErrorString();
+{{val(x[1,1], 1.0), val(x[1,2], 1.0), val(x[1,3], 1.0)}, {val(x[2,1], 1.0), val(x[2,2], 1.0), val(x[2,3], 1.0)}, {val(x[3,1], 1.0), val(x[3,2], 1.0), val(x[3,3], 1.0)}};
+simulate(triangularLoops.States); getErrorString();
+{{val(x[1,1], 1.0), val(x[1,2], 1.0), val(x[1,3], 1.0)}, {val(x[2,1], 1.0), val(x[2,2], 1.0), val(x[2,3], 1.0)}, {val(x[3,1], 1.0), val(x[3,2], 1.0), val(x[3,3], 1.0)}};
+simulate(triangularLoops.ThreeLevels); getErrorString();
+{val(x[1,1,1], 1.0), val(x[1,1,2], 1.0), val(x[1,2,1], 1.0), val(x[1,2,2], 1.0), val(x[2,1,1], 1.0), val(x[2,1,2], 1.0), val(x[2,2,1], 1.0), val(x[2,2,2], 1.0)};
+
+// Result:
+// true
+// ""
+// true
+// ""
+// record SimulationResult
+//     resultFile = "triangularLoops.Algebraic_res.mat",
+//     simulationOptions = "startTime = 0.0, stopTime = 1.0, numberOfIntervals = 500, tolerance = 1e-6, method = 'auto', fileNamePrefix = 'triangularLoops.Algebraic', options = '', outputFormat = 'mat', variableFilter = '.*', cflags = '', simflags = ''",
+//     messages = "LOG_SUCCESS       | info    | The initialization finished successfully without homotopy method.
+// LOG_SUCCESS       | info    | The simulation finished successfully.
+// "
+// end SimulationResult;
+// ""
+// {{12.0, 22.0, 32.0}, {22.0, 23.0, 33.0}, {32.0, 33.0, 34.0}}
+// record SimulationResult
+//     resultFile = "triangularLoops.States_res.mat",
+//     simulationOptions = "startTime = 0.0, stopTime = 1.0, numberOfIntervals = 500, tolerance = 1e-6, method = 'auto', fileNamePrefix = 'triangularLoops.States', options = '', outputFormat = 'mat', variableFilter = '.*', cflags = '', simflags = ''",
+//     messages = "LOG_SUCCESS       | info    | The initialization finished successfully without homotopy method.
+// LOG_SUCCESS       | info    | The simulation finished successfully.
+// "
+// end SimulationResult;
+// ""
+// {{1.9999999999999991, 1.0, 1.0}, {1.9999999999999991, 2.9999999999999982, 1.0}, {1.9999999999999991, 2.9999999999999982, 3.9999999999999964}}
+// record SimulationResult
+//     resultFile = "triangularLoops.ThreeLevels_res.mat",
+//     simulationOptions = "startTime = 0.0, stopTime = 1.0, numberOfIntervals = 500, tolerance = 1e-6, method = 'auto', fileNamePrefix = 'triangularLoops.ThreeLevels', options = '', outputFormat = 'mat', variableFilter = '.*', cflags = '', simflags = ''",
+//     messages = "LOG_SUCCESS       | info    | The initialization finished successfully without homotopy method.
+// LOG_SUCCESS       | info    | The simulation finished successfully.
+// "
+// end SimulationResult;
+// ""
+// {111.0, -1.0, -2.0, -2.0, 211.0, -1.0, 221.0, 222.0}
+// endResult

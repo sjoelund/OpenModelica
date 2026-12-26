@@ -2423,9 +2423,43 @@ algorithm
   end if;
 
   if not listEmpty(non_connects) then
-    equations := Equation.FOR(iter, opt_range, non_connects, scope, src) :: equations;
+    eq := Equation.FOR(iter, opt_range, non_connects, scope, src);
+
+    // The new backend needs inner loops with a constant size.
+    if Flags.getConfigBool(Flags.NEW_BACKEND) and not Flags.getConfigBool(Flags.RESIZABLE_ARRAYS) and
+       isSome(opt_range) and not Expression.contains(Util.getOption(opt_range), Expression.isIterator) and
+       List.any(non_connects, function hasRangeOfIterator(iterator = iter)) then
+      equations := unrollForLoop(eq, prefix, equations, settings);
+    else
+      equations := eq :: equations;
+    end if;
   end if;
 end splitForLoop;
+
+function hasRangeOfIterator
+  "Whether an equation contains a for-loop with a range that depends on the iterator."
+  input Equation eq;
+  input InstNode iterator;
+  output Boolean res;
+protected
+  function isForOfIterator
+    input Equation eq;
+    input InstNode iterator;
+    output Boolean res;
+  protected
+    Expression range;
+  algorithm
+    res := match eq
+      // the size of an array component is often the same for all elements
+      case Equation.FOR(range = SOME(range))
+        then Expression.containsIterator(range, iterator) and
+             Expression.containsIterator(Ceval.tryEvalExp(range), iterator);
+      else false;
+    end match;
+  end isForOfIterator;
+algorithm
+  res := Equation.contains(eq, function isForOfIterator(iterator = iterator));
+end hasRangeOfIterator;
 
 function splitForLoop2
   input list<Equation> forBody;

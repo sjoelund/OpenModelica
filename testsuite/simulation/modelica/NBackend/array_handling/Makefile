@@ -5,6 +5,7 @@ resizableDummyBoxes.mos \
 sumArrayConstructor.mos \
 sumElementSolve.mos \
 literalSlice.mos \
+triangularLoops.mos \
 emptyArrayReduction.mos \
 identityRealCast.mos \
 sumRecordArraySlice.mos \

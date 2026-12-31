@@ -140,6 +140,10 @@ typedef struct DATA_HOMOTOPY
   int eqSystemNumber;
   double timeValue;
   int mixedSystem;
+  modelica_boolean heldSolution; /* xHeld solves the system with the relations held */
+  double* xHeld;
+  double* fHeld;
+  modelica_boolean heldAtSwitch; /* xHeld solves it with its own relations, too, at the lowest tolerance */
 
   DATA_HYBRD* dataHybrid;
 
@@ -204,6 +208,8 @@ DATA_HOMOTOPY* allocateHomotopyData(size_t size, NLS_USERDATA* userData)
   homotopyData->x0 = (double*) calloc((size+1),sizeof(double));
   homotopyData->xStart = (double*) calloc(size,sizeof(double));
   homotopyData->x1 = (double*) calloc((size+1),sizeof(double));
+  homotopyData->xHeld = (double*) calloc(size,sizeof(double));
+  homotopyData->fHeld = (double*) calloc(size,sizeof(double));
   homotopyData->finit = (double*) calloc(size,sizeof(double));
   homotopyData->fx0 = (double*) calloc(size,sizeof(double));
   homotopyData->fJac = (double*) calloc((size*jacCols),sizeof(double));
@@ -264,6 +270,8 @@ void freeHomotopyData(DATA_HOMOTOPY* homotopyData)
   free(homotopyData->x0);
   free(homotopyData->xStart);
   free(homotopyData->x1);
+  free(homotopyData->xHeld);
+  free(homotopyData->fHeld);
   free(homotopyData->dxScaled);
 
   /* homotopy */
@@ -669,14 +677,6 @@ void vecDiff(int n, double *a, double *b, double *c)
   int i;
   for (i=0;i<n;i++)
     c[i] = a[i] - b[i];
-}
-
-int isNotEqualVectorInt(int n, modelica_boolean *a, modelica_boolean *b)
-{
-  int i, isNotEqual = 0;
-  for (i=0;i<n;i++)
-    isNotEqual += abs(a[i] - b[i]);
-  return isNotEqual;
 }
 
 void vecMultScaling(int n, double *a, double *b, double *c)
@@ -2315,8 +2315,6 @@ NLS_SOLVER_STATUS solveHomotopy(DATA *data, threadData_t *threadData, NONLINEAR_
   int constraintViolated;
   homotopyData->initHomotopy = nlsData->initHomotopy;
 
-  modelica_boolean* relationsPreBackup;
-  relationsPreBackup = (modelica_boolean*) malloc(data->modelData->nRelations*sizeof(modelica_boolean));
 
   homotopyData->f = wrapper_fvec;
   homotopyData->f_con = wrapper_fvec_constraints;
@@ -2324,6 +2322,7 @@ NLS_SOLVER_STATUS solveHomotopy(DATA *data, threadData_t *threadData, NONLINEAR_
 
   homotopyData->eqSystemNumber = nlsData->equationIndex;
   homotopyData->mixedSystem = mixedSystem;
+  homotopyData->heldSolution = FALSE;
   homotopyData->timeValue = data->localData[0]->timeValue;
   homotopyData->minValue = nlsData->min;
   homotopyData->maxValue = nlsData->max;
@@ -2386,9 +2385,6 @@ NLS_SOLVER_STATUS solveHomotopy(DATA *data, threadData_t *threadData, NONLINEAR_
       {
         *omc_solveContinuous(data, threadData) = 0;
       }
-      /* evaluate with discontinuities */
-      if (mixedSystem)
-        memcpy(relationsPreBackup, data->simulationInfo->relations, sizeof(modelica_boolean)*data->modelData->nRelations);
 
       if (homotopyData->casualTearingSet){
         constraintViolated = homotopyData->f_con(homotopyData, homotopyData->x0, homotopyData->f1);
@@ -2429,8 +2425,6 @@ NLS_SOLVER_STATUS solveHomotopy(DATA *data, threadData_t *threadData, NONLINEAR_
         assert = 0;
       } else {
         /* keep the relations at x0, also for the Jacobian, like Newton's method does */
-        if (mixedSystem)
-          memcpy(relationsPreBackup, data->simulationInfo->relations, sizeof(modelica_boolean)*data->modelData->nRelations);
         *omc_solveContinuous(data, threadData) = 1;
         homotopyData->fJac_f(homotopyData, homotopyData->x0, homotopyData->fJac);
         if (smallChange)
@@ -2516,6 +2510,7 @@ NLS_SOLVER_STATUS solveHomotopy(DATA *data, threadData_t *threadData, NONLINEAR_
 
       if (homotopyData->info == -1){
         solverDataHybrid = (DATA_HYBRD*)(homotopyData->dataHybrid);
+        solverDataHybrid->keepTolerance = preferHeldSolution(nlsData);
         nlsData->solverData = solverDataHybrid;
 
         homotopyData->info = solveHybrd(data, threadData, nlsData);
@@ -2534,28 +2529,30 @@ NLS_SOLVER_STATUS solveHomotopy(DATA *data, threadData_t *threadData, NONLINEAR_
       /* This case may be switched off, because of event chattering!!!*/
       if(mixedSystem && data->simulationInfo->discreteCall && (alreadyTested<1))
       {
+        int (*f)(DATA_HOMOTOPY*, double*, double*) = homotopyData->casualTearingSet ? homotopyData->f_con : homotopyData->f;
         debugVectorBool(OMC_LOG_NLS_V,"Relations Pre vector", data->simulationInfo->relationsPre, data->modelData->nRelations);
-        debugVectorBool(OMC_LOG_NLS_V,"Relations Backup vector", relationsPreBackup, data->modelData->nRelations);
+        *omc_solveContinuous(data, threadData) = 1;
+        f(homotopyData, homotopyData->x, homotopyData->fHeld);
         *omc_solveContinuous(data, threadData) = 0;
-
-        if (homotopyData->casualTearingSet){
-          constraintViolated = homotopyData->f_con(homotopyData, homotopyData->x, homotopyData->f1);
-          if (constraintViolated){
-            success = NLS_FAILED;
-            break;
-          }
+        constraintViolated = f(homotopyData, homotopyData->x, homotopyData->f1);
+        if (homotopyData->casualTearingSet && constraintViolated){
+          success = NLS_FAILED;
+          break;
         }
-        else
-          homotopyData->f(homotopyData, homotopyData->x, homotopyData->f1);
 
         debugVectorBool(OMC_LOG_NLS_V,"Relations vector", data->simulationInfo->relations, data->modelData->nRelations);
-        if (isNotEqualVectorInt(data->modelData->nRelations, data->simulationInfo->relations, relationsPreBackup)>0)
+        if (memcmp(homotopyData->f1, homotopyData->fHeld, homotopyData->n*sizeof(double)) != 0)
         {
           /* re-run the solution process, since relations in the system have changed */
           success = NLS_FAILED;
           giveUp = 0;
           runHomotopy = 0;
           alreadyTested = 1;
+          homotopyData->heldSolution = !homotopyData->casualTearingSet;
+          vecCopy(homotopyData->n, homotopyData->x, homotopyData->xHeld);
+          vecDivScaling(homotopyData->n, homotopyData->f1, homotopyData->resScaling, homotopyData->fvecScaled);
+          homotopyData->heldAtSwitch = vec2NormSqrd(homotopyData->n, homotopyData->f1) <= HYBRD_LOWEST_TOL*HYBRD_LOWEST_TOL
+                                       || vec2NormSqrd(homotopyData->n, homotopyData->fvecScaled) <= HYBRD_LOWEST_TOL*HYBRD_LOWEST_TOL;
           vecCopy(homotopyData->n, homotopyData->x0, homotopyData->x);
           vecCopy(homotopyData->n, homotopyData->fx0, homotopyData->f1);
           vecCopy(homotopyData->n*homotopyData->m, homotopyData->fJacx0, homotopyData->fJac);
@@ -2689,7 +2686,6 @@ NLS_SOLVER_STATUS solveHomotopy(DATA *data, threadData_t *threadData, NONLINEAR_
   {
     debugString(OMC_LOG_NLS_V,"Homotopy solver did not converge!");
   }
-  free(relationsPreBackup);
 
   if (!homotopyData->initHomotopy) {
     messageClose(OMC_LOG_NLS_V);
@@ -2714,6 +2710,50 @@ NLS_SOLVER_STATUS solveHomotopy(DATA *data, threadData_t *threadData, NONLINEAR_
   homotopyData->numberOfIterations = 0;
 
   return success;
+}
+
+/**
+ * @brief Is the solution with the relations held better than one with a lowered tolerance?
+ *
+ * Not at the point where a relation switches without a jump, e.g. the knee of an ideal diode.
+ */
+modelica_boolean preferHeldSolution(NONLINEAR_SYSTEM_DATA* nlsData)
+{
+  DATA_HOMOTOPY* homotopyData = (DATA_HOMOTOPY*)(nlsData->solverData);
+  return homotopyData->heldSolution && !homotopyData->heldAtSwitch;
+}
+
+/**
+ * @brief Take the solution found with the relations held.
+ *
+ * Without a solution that agrees with its own relations, the event iteration
+ * has to go on: it stops only when the relations stay the same.
+ *
+ * @param data        Runtime data struct.
+ * @param threadData  Thread data for error handling.
+ * @param nlsData     Non-linear system data of a failed `solveHomotopy`.
+ * @return            NLS_SOLVED if there is such a solution, NLS_FAILED otherwise.
+ */
+NLS_SOLVER_STATUS takeHeldSolution(DATA *data, threadData_t *threadData, NONLINEAR_SYSTEM_DATA* nlsData)
+{
+  DATA_HOMOTOPY* homotopyData = (DATA_HOMOTOPY*)(nlsData->solverData);
+
+  if (!homotopyData->heldSolution) {
+    return NLS_FAILED;
+  }
+  /* the relations of this point, then the variables for the held ones */
+  *omc_solveContinuous(data, threadData) = 0;
+  homotopyData->f(homotopyData, homotopyData->xHeld, homotopyData->f1);
+  *omc_solveContinuous(data, threadData) = 1;
+  homotopyData->f(homotopyData, homotopyData->xHeld, homotopyData->f1);
+  if (OMC_ERROR_RAISED()) {
+    OMC_ERROR_CLEAR();
+    return NLS_FAILED;
+  }
+  debugString(OMC_LOG_NLS_V, "No solution with free relations. Take the one with the relations held.");
+  vecCopy(homotopyData->n, homotopyData->xHeld, nlsData->nlsx);
+  data->simulationInfo->heldSolution = nlsData->equationIndex;
+  return NLS_SOLVED;
 }
 
 /**

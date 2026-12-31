@@ -271,9 +271,8 @@ pub trait NlsState {
     /// The relation-evaluation mode: 0 held, 1 event, 2 initialization.
     fn relation_mode(&self) -> u32;
     fn set_relation_mode(&mut self, mode: u32);
-    /// C's `relations[]`; snapshotted to see a mixed system's discrete state settle.
-    fn relations(&self, out: &mut [i32]);
-    fn relation_count(&self) -> usize;
+    /// Set C's `heldSolution`.
+    fn note_held_solution(&mut self, eq_index: u32);
     /// C's `simulationInfo->lambda`.
     fn lambda(&self) -> f64;
     fn set_lambda(&mut self, v: f64);
@@ -2233,6 +2232,10 @@ fn log_assert_handled() {
     );
 }
 
+const HYBRD_TOL: f64 = 1e-12;
+/// After all steps of "reduce the tolerance slightly".
+const HYBRD_LOWEST_TOL: f64 = 1e-7;
+
 /// C's `solveHybrd` (nonlinearSolverHybrd.c): MINPACK `hybrd` over C's
 /// forward-difference Jacobian, wrapped in the retry ladder C grinds through before
 /// giving a system up. Every rung restarts the whole solve — the trust-region
@@ -2264,6 +2267,7 @@ fn hybrd_c(
     mut jac: Option<&mut dyn FnMut(&[f64], &mut [f64])>,
     set_continuous: &mut dyn FnMut(bool),
     residual: &mut [f64],
+    keep_tolerance: bool,
 ) -> bool {
     use omclog;
     let mut use_xscaling = true;
@@ -2323,7 +2327,7 @@ fn hybrd_c(
     let initial_factor = 100.0f64;
     let discrete_call = t.discrete;
 
-    let mut local_tol = 1.0e-12f64;
+    let mut local_tol = HYBRD_TOL;
     let mut factor = initial_factor;
     let mut continuous = true;
     let mut non_continuous = false;
@@ -2599,7 +2603,7 @@ fn hybrd_c(
             retries2 = 0;
             retries3 += 1;
             log_rung!(" - iteration making no progress:\t disable solver internal scaling.");
-        } else if retries3 < 6 {
+        } else if retries3 < 6 && !keep_tolerance {
             restart(&mut xv, &nlsx);
             local_tol *= 10.0;
             factor = initial_factor;
@@ -2617,7 +2621,7 @@ fn hybrd_c(
                 retries * retries2 * retries3
             );
             x.copy_from_slice(&xv);
-            set_continuous(true);
+            set_continuous(false);
             return false;
         }
     }
@@ -4529,10 +4533,9 @@ pub fn solve_nls(
     // from `nlsx`: its extrapolation is still zeroes, and the equidistant homotopy
     // hands each lambda step the previous one's solution through the unknowns.
     x.copy_from_slice(if saved_rel_fresh != 0 { &nlsx_old } else { &guess });
-    // C's `relationsPreBackup`; `updateInnerEquation` primes at `nlsx`. C gates it on
-    // `discreteCall`, which `functionInitialEquations` also sets, so an initial system
-    // gets it too — with relations already fresh there, only an event moves the flag.
-    let mut rel_backup = alloc::vec::Vec::new();
+    // `updateInnerEquation` primes at `nlsx`. C gates it on `discreteCall`, which
+    // `functionInitialEquations` also sets, so an initial system gets it too — with
+    // relations already fresh there, only an event moves the flag.
     if saved_rel_fresh != 0 {
         if discrete_call {
             state.borrow_mut().set_relation_mode(1);
@@ -4542,10 +4545,6 @@ pub fn solve_nls(
         uncounted(&n_feval, || eval(&nlsx_old, &mut scratch));
         if eval_threw() {
             log_assert_handled();
-        }
-        if mixed {
-            rel_backup = vec![0i32; state.borrow().relation_count()];
-            state.borrow().relations(&mut rel_backup);
         }
         if discrete_call {
             state.borrow_mut().set_relation_mode(0);
@@ -4607,6 +4606,8 @@ pub fn solve_nls(
     let mut settled = false;
     // C's `alreadyTested`: the mixed re-check below fires at most once.
     let mut retried = false;
+    // C's `xHeld`: the solution before the retry.
+    let mut held = alloc::vec::Vec::new();
     // C's `x0`, which the mixed retry restarts from; re-taken per homotopy attempt.
     // C's `solve_nonlinear_system` homotopy dispatch: only a *local* equidistant
     // approach sweeps here.
@@ -4689,6 +4690,9 @@ pub fn solve_nls(
             }
             settled = false;
             retried = false;
+            held.clear();
+            // C's `preferHeldSolution`.
+            let mut keep_tolerance = false;
             start_point.copy_from_slice(&x);
             let attempt_converged = loop {
                 // A system C would hand to kinsol+KLU: scaled Newton over the CSC Jacobian
@@ -4851,6 +4855,7 @@ pub fn solve_nls(
                                         has_jac.then_some(&mut jaceval as &mut dyn FnMut(&[f64], &mut [f64])),
                                         &mut set_cont,
                                         &mut *mem.residual,
+                                        keep_tolerance,
                                     );
                                     if !converged {
                                         best.copy_from_slice(&x);
@@ -4893,6 +4898,7 @@ pub fn solve_nls(
                             has_jac.then_some(&mut jaceval as &mut dyn FnMut(&[f64], &mut [f64])),
                             &mut set_cont,
                             &mut *mem.residual,
+                            keep_tolerance,
                         );
                         if !converged {
                             best.copy_from_slice(&x);
@@ -4915,7 +4921,21 @@ pub fn solve_nls(
                             has_jac.then_some(&mut jaceval as &mut dyn FnMut(&[f64], &mut [f64])),
                             &mut set_cont,
                             &mut *mem.residual,
+                            keep_tolerance,
                         );
+                    }
+                    // C's `takeHeldSolution`.
+                    if !converged && homotopy_solver && !casual && !strict_used && !held.is_empty() {
+                        x.copy_from_slice(&held);
+                        set_cont(false);
+                        eval(&x, &mut scratch);
+                        set_cont(true);
+                        eval(&x, &mut scratch);
+                        converged = !eval_threw();
+                        settled = converged;
+                        if converged {
+                            state.borrow_mut().note_held_solution(eq_index);
+                        }
                     }
                     // Not C's; these catch what C gives up on.
                     // `nls_accept` takes only a point at tolerance, so none can report a non-root.
@@ -4971,21 +4991,27 @@ pub fn solve_nls(
                     }
                     converged
                 };
-                // C's `solveHomotopy` mixed tail: relations live at the solution, and if the
-                // branch moved, the *same* ladder again from the start point with them live.
+                // C's `solveHomotopy` mixed tail: relations live at the solution, and if that
+                // changes the residual, the *same* ladder again from the start point with them live.
                 if !converged || !mixed || retried {
                     break converged;
                 }
+                let mut f_held = vec![0.0f64; n];
+                state.borrow_mut().set_relation_mode(0);
+                uncounted(&n_feval, || eval(&x, &mut f_held));
                 state.borrow_mut().set_relation_mode(saved_rel_fresh);
                 uncounted(&n_feval, || eval(&x, &mut scratch));
                 settled = true;
-                let mut rel_now = vec![0i32; rel_backup.len()];
-                state.borrow().relations(&mut rel_now);
-                if rel_now == rel_backup {
+                if scratch.iter().zip(&f_held).all(|(a, b)| a.to_bits() == b.to_bits()) {
                     break converged;
                 }
                 retried = true;
                 settled = false;
+                held = x.to_vec();
+                // C's `heldAtSwitch`.
+                let at_switch = enorm(&scratch) <= HYBRD_LOWEST_TOL
+                    || scaled_sq(n, &scratch, &res_scaling) <= HYBRD_LOWEST_TOL * HYBRD_LOWEST_TOL;
+                keep_tolerance = !casual && !at_switch;
                 x.copy_from_slice(&start_point);
             };
             if strict_used {
@@ -5433,6 +5459,7 @@ mod tests {
             None,
             &mut cont,
             &mut vec![0.0; n],
+            false,
         ));
         for i in 0..n {
             assert!((x[i] - (i + 1) as f64).abs() < 1e-6, "x={x:?}");
